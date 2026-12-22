@@ -35,7 +35,12 @@ final class Camera: NSObject {
     }
 
     func capture() async -> UIImage? {
-        await withCheckedContinuation { continuation in
+        // capturePhoto raises an exception without an active video connection.
+        guard let connection = photoOutput.connection(with: .video),
+              connection.isActive, connection.isEnabled
+        else { return nil }
+
+        return await withCheckedContinuation { continuation in
             photoContinuation = continuation
             photoOutput.capturePhoto(with: AVCapturePhotoSettings(), delegate: self)
         }
@@ -47,6 +52,14 @@ extension Camera: AVCapturePhotoCaptureDelegate {
         let image = photo.fileDataRepresentation().flatMap(UIImage.init(data:))
         Task { @MainActor in
             self.photoContinuation?.resume(returning: image)
+            self.photoContinuation = nil
+        }
+    }
+
+    // Always called last, once per capture, even when no photo was delivered.
+    nonisolated func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
+        Task { @MainActor in
+            self.photoContinuation?.resume(returning: nil)
             self.photoContinuation = nil
         }
     }
