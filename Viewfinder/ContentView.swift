@@ -15,7 +15,7 @@ struct ContentView: View {
             if isAuthorized {
                 ZStack {
                     if let photo {
-                        DebugMaskView(photo: photo) {
+                        WhiteningView(photo: photo) {
                             self.photo = nil
                         }
                     } else {
@@ -79,33 +79,43 @@ private func crosshairCenter(in size: CGSize) -> CGPoint {
     CGPoint(x: size.width / 2, y: size.height / 2 - size.height * 0.05)
 }
 
-/// Debug screen: shows the photo with the foreground instance under the crosshair tinted red.
-private struct DebugMaskView: View {
+/// After the shot: highlights the object under the crosshair (red tint), pauses, dissolves it with
+/// the fill, pauses, then veils the photo in soft white, edges first and the crosshair last, over
+/// 10 s. With no object found, the whitening starts at once.
+private struct WhiteningView: View {
     let photo: UIImage
     let onTap: () -> Void
+    @State private var progress: CGFloat = 0
     @State private var tint: UIImage?
     @State private var patch: UIImage?
+    @State private var tintOpacity = 1.0
     @State private var isProcessing = true
+
+    private let highlightPause = 1.5   // s, object stays highlighted, fade-in included
+    private let dissolveTime = 5.5     // s, object fades away
+    private let emptyPause = 1.0       // s, photo without the object
 
     var body: some View {
         GeometryReader { geometry in
             let center = crosshairCenter(in: geometry.size)
 
             ZStack {
-                filled(photo)
-
-                if let patch {
-                    filled(patch)
-                        .transition(.opacity)
-                }
+                photoLayer
 
                 if let tint {
                     filled(tint)
+                        .opacity(tintOpacity)
                         .transition(.opacity)
                 }
 
+                WhiteVeil(
+                    progress: Double(progress),
+                    center: UnitPoint(x: center.x / geometry.size.width, y: center.y / geometry.size.height)
+                )
+
                 CrosshairIcon()
                     .position(center)
+                    .opacity(1 - progress)
                     .accessibilityHidden(true)
 
                 if isProcessing {
@@ -116,23 +126,25 @@ private struct DebugMaskView: View {
                 }
             }
             .task {
-                let size = geometry.size
-                let selection = await InstanceTinter.select(photo: photo, viewSize: size, crosshair: center)
-                if Task.isCancelled { return }
-                guard let selection else {
-                    isProcessing = false
-                    return
-                }
-                tint = selection.tint
-                let result = await InstanceTinter.vanish(selection)
+                let selection = await InstanceTinter.select(photo: photo, viewSize: geometry.size, crosshair: center)
                 if Task.isCancelled { return }
                 isProcessing = false
-                if let result {
-                    withAnimation(.easeInOut(duration: 1.5)) {
-                        patch = result
-                        tint = nil
-                    }
+
+                if let selection {
+                    async let fill = InstanceTinter.vanish(selection)      // runs during the pause
+                    withAnimation(.easeOut(duration: 0.3)) { tint = selection.tint }
+                    try? await Task.sleep(for: .seconds(highlightPause))
+                    let result = await fill
+                    if Task.isCancelled { return }
+
+                    withAnimation(.easeOut(duration: 1)) { tintOpacity = 0 }
+                    withAnimation(.easeInOut(duration: dissolveTime)) { patch = result }
+                    // No fill: nothing dissolves, so wait only for the red to fade.
+                    try? await Task.sleep(for: .seconds((result == nil ? 1 : dissolveTime) + emptyPause))
+                    if Task.isCancelled { return }
                 }
+
+                withAnimation(.linear(duration: 10)) { progress = 1 }
             }
         }
         .ignoresSafeArea()
@@ -144,7 +156,19 @@ private struct DebugMaskView: View {
         .accessibilityAddTraits(.isButton)
     }
 
-    /// Same scaledToFill + clip layout for the photo and the tint, so they stay aligned.
+    /// The photo with the fill (if any) on top, same layout for both.
+    private var photoLayer: some View {
+        ZStack {
+            filled(photo)
+
+            if let patch {
+                filled(patch)
+                    .transition(.opacity)
+            }
+        }
+    }
+
+    /// Same scaledToFill + clip layout for the photo, fill and tint, so they stay aligned.
     private func filled(_ image: UIImage) -> some View {
         Color.clear
             .overlay {
@@ -155,6 +179,34 @@ private struct DebugMaskView: View {
             .clipped()
     }
 }
+
+/// White gradient that closes in from the screen edges to `center`. Clear at progress 0, solid white at 1.
+private struct WhiteVeil: View, Animatable {
+    var progress: Double
+    let center: UnitPoint
+
+    // Width of the soft edge relative to the center-to-corner distance. Larger = softer.
+    private let softness = 1.2
+
+    var animatableData: Double {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    var body: some View {
+        EllipticalGradient(
+            stops: (0...16).map { i in
+                let distance = Double(i) / 16
+                let x = min(max((distance - 1 + progress * (1 + softness)) / softness, 0), 1)
+                return Gradient.Stop(color: .white.opacity(x * x * (3 - 2 * x)), location: distance)
+            },
+            center: center,
+            startRadiusFraction: 0,
+            endRadiusFraction: hypot(max(center.x, 1 - center.x), max(center.y, 1 - center.y))
+        )
+    }
+}
+
 
 private nonisolated enum InstanceTinter {
     nonisolated struct Selection: Sendable {
