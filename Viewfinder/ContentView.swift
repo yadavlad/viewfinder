@@ -1,30 +1,61 @@
 import SwiftUI
 import AVFoundation
+import CoreMotion
 import Vision
 import CoreImage.CIFilterBuiltins
 
 struct ContentView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @State private var isAuthorized = false
     @State private var isDenied = false
     @State private var camera = Camera()
-    @State private var photo: UIImage?
+    @State private var motion = Motion()
+    @State private var shot: Shot?
     @State private var isCapturing = false
+    @State private var isModelReady = false
+
+    // What the user sees and what the shutter takes: always replaced together.
+    @State private var shown: LiveResult?
+    @State private var candidate: LiveResult?   // newest result that did not match `shown` (while still)
+    @State private var unmatched = 0            // updates in a row that did not match `shown`
+    @State private var hold = 0.0               // 0...1, how long the phone has held still on the object
+    @State private var stillSince: Double?      // start of the current still period, nil while moving
 
     var body: some View {
         Group {
             if isAuthorized {
                 ZStack {
-                    if let photo {
-                        WhiteningView(photo: photo) {
-                            self.photo = nil
+                    if let shot {
+                        WhiteningView(photo: shot.photo, selection: shot.selection, tintOpacity: shot.tintOpacity) {
+                            self.shot = nil
                         }
                     } else {
                         CameraPreview(camera: camera)
                             .ignoresSafeArea()
 
                         GeometryReader { geometry in
-                            CrosshairIcon()
-                                .position(crosshairCenter(in: geometry.size))
+                            ZStack {
+                                if let tint = shown?.mask?.tint {
+                                    // Same scaledToFill + clip layout as the preview.
+                                    Color.clear
+                                        .overlay {
+                                            Image(uiImage: tint)
+                                                .resizable()
+                                                .scaledToFill()
+                                        }
+                                        .clipped()
+                                        .opacity(tintOpacity)
+                                }
+
+                                CrosshairIcon()
+                                    .position(crosshairCenter(in: geometry.size))
+                            }
+                            .task(id: scenePhase == .active) {
+                                await runFrameLoop(viewSize: geometry.size)
+                            }
+                            .task(id: scenePhase == .active) {
+                                await runMotion()
+                            }
                         }
                         .ignoresSafeArea()
                         .allowsHitTesting(false)
@@ -32,20 +63,25 @@ struct ContentView: View {
 
                         VStack {
                             Spacer()
-                            Button {
-                                isCapturing = true
-                                Task {
-                                    photo = await camera.capture()
-                                    isCapturing = false
-                                }
-                            } label: {
+                            Button(action: shoot) {
                                 ShutterButton()
                             }
                             .buttonStyle(.plain)
-                            .disabled(isCapturing)
+                            .disabled(shown == nil || isCapturing)
                             .accessibilityLabel("Take photo")
                             .padding(.bottom, 24)
                         }
+                    }
+                }
+                // Once per launch: kept out of the camera branch so the photo screen doesn't cancel it.
+                .task {
+                    switch await InstanceTinter.modelStatus() {
+                    case .ready:
+                        isModelReady = true
+                    case .unavailable:
+                        break
+                    case .needsDownload:
+                        isModelReady = await InstanceTinter.downloadModel()
                     }
                 }
             } else if isDenied {
@@ -56,6 +92,119 @@ struct ContentView: View {
         }
         .task {
             await requestAccessIfNeeded()
+        }
+    }
+
+    /// Live tint opacity, on top of the tint's own 50% red.
+    private var tintOpacity: Double {
+        Live.tintBaseOpacity + Live.tintHoldOpacity * hold
+    }
+
+    // MARK: - Live mask
+
+    private func clearLive() {
+        shown = nil
+        candidate = nil
+        unmatched = 0
+        hold = 0
+    }
+
+    /// One segmentation at a time on the newest frame, at most `Live.maxUpdatesPerSecond`.
+    /// Runs without the model too (frames without a mask), so the shutter always works.
+    /// Cancelled when the camera screen goes away or the app is not active.
+    private func runFrameLoop(viewSize: CGSize) async {
+        clearLive()
+        guard scenePhase == .active else { return }
+
+        let crosshair = crosshairCenter(in: viewSize)
+        let minInterval = Duration.seconds(1 / Live.maxUpdatesPerSecond)
+        var nextStart = ContinuousClock.now
+        for await frame in camera.frames() {
+            let start = ContinuousClock.now
+            if start < nextStart { continue }   // drop frames until the next slot
+            nextStart = start + minInterval
+
+            let update = await InstanceTinter.live(
+                frame: frame, viewSize: viewSize, crosshair: crosshair, useModel: isModelReady,
+                shown: shown?.mask?.thumb, candidate: candidate?.mask?.thumb)
+            if Task.isCancelled { return }
+            if isCapturing { continue }   // the shutter froze what is shown
+            accept(update)
+        }
+    }
+
+    /// Decides what is shown. While moving: the newest result. While still: keeps the shown
+    /// result until the new ones agree with each other, so the selection doesn't flip.
+    private func accept(_ update: LiveUpdate) {
+        let new = update.result
+        guard stillSince != nil, shown?.mask != nil else {
+            show(new)
+            return
+        }
+        if new.mask != nil, update.matchesShown {
+            show(new)
+            return
+        }
+
+        unmatched += 1
+        let agreesWithCandidate = candidate.map { ($0.mask == nil && new.mask == nil) || update.matchesCandidate } ?? false
+        if agreesWithCandidate || unmatched >= Live.unmatchedLimit {
+            show(new)
+            hold = 0
+        } else {
+            candidate = new
+        }
+    }
+
+    private func show(_ result: LiveResult) {
+        shown = result
+        candidate = nil
+        unmatched = 0
+        if result.mask == nil { hold = 0 }
+    }
+
+    /// Tracks stillness and drives `hold` from each motion sample, using real elapsed time.
+    private func runMotion() async {
+        stillSince = nil
+        var last: Double?
+        for await sample in motion.samples() {
+            let dt = last.map { sample.time - $0 } ?? 0
+            last = sample.time
+
+            if sample.rate < Live.stillRotationRate {
+                if stillSince == nil { stillSince = sample.time }
+            } else {
+                stillSince = nil
+            }
+
+            var newHold = 0.0
+            if let shown, shown.mask != nil {
+                newHold = hold
+                if let stillSince {
+                    // Sample times and frame times are both seconds on the system uptime clock.
+                    if CMTimeGetSeconds(shown.frame.timestamp) > stillSince {
+                        newHold = min(1, hold + dt / Live.holdRiseTime)
+                    }
+                } else {
+                    newHold = max(0, hold - dt / Live.holdFallTime)
+                }
+            }
+            if newHold != hold { hold = newHold }
+        }
+    }
+
+    // MARK: - Shutter
+
+    /// Opens the whitening screen with the shown result: no new photo, no new segmentation.
+    private func shoot() {
+        guard let result = shown, !isCapturing else { return }
+        isCapturing = true
+        Task {
+            if let capture = await InstanceTinter.capture(result) {
+                shot = Shot(photo: UIImage(cgImage: capture.image), selection: capture.selection, tintOpacity: tintOpacity)
+                clearLive()
+            }
+            isCapturing = false
         }
     }
 
@@ -73,24 +222,153 @@ struct ContentView: View {
     }
 }
 
+/// All tuning numbers of the live mask.
+private nonisolated enum Live {
+    static let quality = GenerateIterativeSegmentationRequest.QualityLevel.balanced
+    static let maxUpdatesPerSecond = 5.0
+    static let tintScale = 1.0 / 3             // tint size relative to the frame
+    static let compareScale = 1.0 / 8          // mask comparison size relative to the frame
+    static let maskThreshold = 128             // gray value (0...255) from which a mask pixel is object
+    static let maxScreenCoverage = 0.35        // larger masks are walls, tables, floors: no mask
+    static let matchIoU = 0.7                  // masks match from this intersection / union
+    static let unmatchedLimit = 4              // updates in a row without a match, then the newest is shown
+    static let stillRotationRate = 0.15        // rad/s, below this the phone is still
+    static let motionHz = 30.0
+    static let holdRiseTime = 1.5              // s, hold 0 to 1 while still
+    static let holdFallTime = 0.3              // s, hold 1 to 0 while moving
+    static let tintBaseOpacity = 0.15          // live tint opacity at hold 0
+    static let tintHoldOpacity = 0.85          // added at hold 1
+}
+
+/// Rotation-rate samples at `Live.motionHz`. Without device motion the phone counts as always
+/// still, sampled by a timer.
+private nonisolated struct MotionSample: Sendable {
+    let time: Double   // s, system uptime clock
+    let rate: Double   // rad/s
+}
+
+private nonisolated final class Motion: @unchecked Sendable {
+    private let manager = CMMotionManager()
+
+    func samples() -> AsyncStream<MotionSample> {
+        AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            if manager.isDeviceMotionAvailable {
+                manager.deviceMotionUpdateInterval = 1 / Live.motionHz
+                manager.startDeviceMotionUpdates(to: OperationQueue()) { motion, _ in
+                    guard let motion else { return }
+                    let r = motion.rotationRate
+                    continuation.yield(MotionSample(time: motion.timestamp, rate: (r.x * r.x + r.y * r.y + r.z * r.z).squareRoot()))
+                }
+                continuation.onTermination = { [manager] _ in manager.stopDeviceMotionUpdates() }
+            } else {
+                let timer = Task {
+                    while !Task.isCancelled {
+                        continuation.yield(MotionSample(time: ProcessInfo.processInfo.systemUptime, rate: 0))
+                        try? await Task.sleep(for: .seconds(1 / Live.motionHz))
+                    }
+                }
+                continuation.onTermination = { _ in timer.cancel() }
+            }
+        }
+    }
+}
+
+/// A mask as a small 0/1 grid, for comparing and measuring.
+private nonisolated struct MaskThumb: Sendable {
+    let width: Int
+    let height: Int
+    let bits: [UInt8]
+
+    /// Intersection / union with `other`; 0 if the sizes differ or both are empty.
+    func iou(_ other: MaskThumb) -> Double {
+        guard width == other.width, height == other.height else { return 0 }
+        var both = 0, either = 0
+        for i in 0..<bits.count {
+            if bits[i] != 0 || other.bits[i] != 0 { either += 1 }
+            if bits[i] != 0 && other.bits[i] != 0 { both += 1 }
+        }
+        return either == 0 ? 0 : Double(both) / Double(either)
+    }
+
+    /// Share of the normalized `area` (0...1 in both axes) covered by the mask.
+    func coverage(of area: CGRect) -> Double {
+        let x0 = Int((area.minX * Double(width)).rounded()), x1 = Int((area.maxX * Double(width)).rounded())
+        let y0 = Int((area.minY * Double(height)).rounded()), y1 = Int((area.maxY * Double(height)).rounded())
+        guard x1 > x0, y1 > y0 else { return 0 }
+        var count = 0
+        for y in y0..<y1 {
+            for x in x0..<x1 where bits[y * width + x] != 0 { count += 1 }
+        }
+        return Double(count) / Double((x1 - x0) * (y1 - y0))
+    }
+}
+
+/// The mask of one frame.
+private nonisolated struct LiveMask: Sendable {
+    let mask: CGImage    // gray mask from Vision, white = object
+    let tint: UIImage    // 50% red overlay at about 1/3 of the frame size
+    let thumb: MaskThumb
+}
+
+/// A frame and its optional mask. The frame's timestamp is its capture time.
+private nonisolated struct LiveResult: Sendable {
+    let frame: CameraFrame
+    let mask: LiveMask?
+}
+
+private nonisolated struct LiveUpdate: Sendable {
+    let result: LiveResult
+    let matchesShown: Bool
+    let matchesCandidate: Bool
+}
+
+/// The frozen frame handed to the whitening screen.
+private struct Shot {
+    let photo: UIImage
+    let selection: InstanceTinter.Selection?
+    let tintOpacity: Double   // opacity of the live tint at the moment of the shot
+}
+
 /// Crosshair position, shared by the crosshair and the whitening center.
 /// `size` must come from a full-screen (ignoresSafeArea) geometry.
 private func crosshairCenter(in size: CGSize) -> CGPoint {
     CGPoint(x: size.width / 2, y: size.height / 2 - size.height * 0.05)
 }
 
-/// After the shot: highlights the object under the crosshair (red tint), pauses, dissolves it with
-/// the fill, pauses, then veils the photo in soft white, edges first and the crosshair last, over
-/// 10 s. With no object found, the whitening starts at once.
+/// Vision seed for the crosshair on an image of `pixelSize` shown scaledToFill in `viewSize`,
+/// or nil if the crosshair is off the image.
+private nonisolated func seedPoint(crosshair: CGPoint, viewSize: CGSize, pixelSize: CGSize) -> NormalizedPoint? {
+    // Crosshair in image pixels, undoing the scaledToFill scale and center crop.
+    let scale = max(viewSize.width / pixelSize.width, viewSize.height / pixelSize.height)
+    let offsetX = (viewSize.width - pixelSize.width * scale) / 2
+    let offsetY = (viewSize.height - pixelSize.height * scale) / 2
+    let px = (crosshair.x - offsetX) / scale
+    let py = (crosshair.y - offsetY) / scale
+    guard px >= 0, py >= 0, px < pixelSize.width, py < pixelSize.height else { return nil }
+
+    // Vision's normalized coordinates have a lower-left origin, so flip y.
+    return NormalizedPoint(x: px / pixelSize.width, y: 1 - py / pixelSize.height)
+}
+
+/// After the shot: the red tint rises from its live opacity to full, the object stays highlighted,
+/// dissolves with the fill, pauses, then the photo is veiled in soft white, edges first and the
+/// crosshair last, over 10 s. With no selection, the whitening starts at once.
 private struct WhiteningView: View {
     let photo: UIImage
+    let selection: InstanceTinter.Selection?
     let onTap: () -> Void
     @State private var progress: CGFloat = 0
-    @State private var tint: UIImage?
     @State private var patch: UIImage?
-    @State private var tintOpacity = 1.0
-    @State private var isProcessing = true
+    @State private var tintOpacity: Double
 
+    init(photo: UIImage, selection: InstanceTinter.Selection?, tintOpacity: Double, onTap: @escaping () -> Void) {
+        self.photo = photo
+        self.selection = selection
+        self.onTap = onTap
+        _tintOpacity = State(initialValue: tintOpacity)
+    }
+
+    private let tintFadeIn = 0.3       // s, tint rises from its live opacity to full
     private let highlightPause = 1.5   // s, object stays highlighted, fade-in included
     private let dissolveTime = 5.5     // s, object fades away
     private let emptyPause = 1.0       // s, photo without the object
@@ -102,10 +380,9 @@ private struct WhiteningView: View {
             ZStack {
                 photoLayer
 
-                if let tint {
-                    filled(tint)
+                if let selection {
+                    filled(selection.tint)
                         .opacity(tintOpacity)
-                        .transition(.opacity)
                 }
 
                 WhiteVeil(
@@ -117,22 +394,11 @@ private struct WhiteningView: View {
                     .position(center)
                     .opacity(1 - progress)
                     .accessibilityHidden(true)
-
-                if isProcessing {
-                    ProgressView()
-                        .controlSize(.large)
-                        .tint(.white)
-                        .position(x: geometry.size.width / 2, y: geometry.size.height * 0.75)
-                }
             }
             .task {
-                let selection = await InstanceTinter.select(photo: photo, viewSize: geometry.size, crosshair: center)
-                if Task.isCancelled { return }
-                isProcessing = false
-
                 if let selection {
                     async let fill = InstanceTinter.vanish(selection)      // runs during the pause
-                    withAnimation(.easeOut(duration: 0.3)) { tint = selection.tint }
+                    withAnimation(.easeOut(duration: tintFadeIn)) { tintOpacity = 1 }
                     try? await Task.sleep(for: .seconds(highlightPause))
                     let result = await fill
                     if Task.isCancelled { return }
@@ -215,69 +481,135 @@ private nonisolated enum InstanceTinter {
         let tint: UIImage    // 50% red overlay, photo pixel size
     }
 
-    /// Finds the object that iterative segmentation selects at `crosshair`: returns the upright
-    /// photo, its mask and a 50% red overlay (same pixel size and aspect as the photo), or nil
-    /// if there is no mask. Downloads the request's model assets first if needed.
-    /// `viewSize` is the full-screen size the photo is shown in with scaledToFill.
+    private nonisolated(unsafe) static let ciContext = CIContext()
+
+    enum ModelStatus: Sendable { case ready, needsDownload, unavailable }
+
     @concurrent
-    static func select(photo: UIImage, viewSize: CGSize, crosshair: CGPoint) async -> Selection? {
-        // Bake the orientation flag into the pixels so Vision and the view agree on "up".
-        let pixelSize = CGSize(width: photo.size.width * photo.scale, height: photo.size.height * photo.scale)
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        let upright = UIGraphicsImageRenderer(size: pixelSize, format: format).image { _ in
-            photo.draw(in: CGRect(origin: .zero, size: pixelSize))
-        }
-        guard let cgImage = upright.cgImage else { return nil }
-
-        // Crosshair in photo pixels, undoing the scaledToFill scale and center crop.
-        let scale = max(viewSize.width / pixelSize.width, viewSize.height / pixelSize.height)
-        let offsetX = (viewSize.width - pixelSize.width * scale) / 2
-        let offsetY = (viewSize.height - pixelSize.height * scale) / 2
-        let px = (crosshair.x - offsetX) / scale
-        let py = (crosshair.y - offsetY) / scale
-        guard px >= 0, py >= 0, px < pixelSize.width, py < pixelSize.height else { return nil }
-
-        // Vision's normalized coordinates have a lower-left origin, so flip y.
-        let seed = NormalizedPoint(x: px / pixelSize.width, y: 1 - py / pixelSize.height)
-        let request = GenerateIterativeSegmentationRequest(seedPoint: seed)
-
-        do {
-            switch await request.assetStatus {
-            case .ready:
-                break
-            case .error:
-                return nil
-            default:
-                try await request.downloadAssets()
-            }
-            guard let observation = try await request.perform(on: cgImage) else { return nil }
-            guard let mask = try? observation.cgImage,
-                  let tint = redTint(of: mask, size: pixelSize)
-            else { return nil }
-            return Selection(image: cgImage, mask: mask, tint: tint)
-        } catch {
-            return nil
+    static func modelStatus() async -> ModelStatus {
+        let request = GenerateIterativeSegmentationRequest(seedPoint: NormalizedPoint(x: 0.5, y: 0.5))
+        switch await request.assetStatus {
+        case .ready: return .ready
+        case .error: return .unavailable
+        default: return .needsDownload
         }
     }
 
-    /// 50% red where the gray mask is white, clear elsewhere, stretched to the photo's pixel size
-    /// (the mask may have a lower resolution but covers the whole photo).
+    /// True if the model is ready afterwards.
+    @concurrent
+    static func downloadModel() async -> Bool {
+        let request = GenerateIterativeSegmentationRequest(seedPoint: NormalizedPoint(x: 0.5, y: 0.5))
+        do {
+            try await request.downloadAssets()
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// One live update for a video frame: segments at the crosshair (a new request per frame, run
+    /// directly on the pixel buffer), draws the tint and compares the mask with `shown` and
+    /// `candidate`. No mask if the model isn't used, the request fails or finds nothing, or the
+    /// mask covers too much of the visible screen (a wall, table or floor).
+    /// `viewSize` is the full-screen size the frame is shown in with scaledToFill.
+    @concurrent
+    static func live(frame: CameraFrame, viewSize: CGSize, crosshair: CGPoint, useModel: Bool,
+                     shown: MaskThumb?, candidate: MaskThumb?) async -> LiveUpdate {
+        let none = LiveUpdate(result: LiveResult(frame: frame, mask: nil), matchesShown: false, matchesCandidate: false)
+        let frameSize = CGSize(width: CVPixelBufferGetWidth(frame.pixelBuffer), height: CVPixelBufferGetHeight(frame.pixelBuffer))
+        guard useModel,
+              let seed = seedPoint(crosshair: crosshair, viewSize: viewSize, pixelSize: frameSize)
+        else { return none }
+
+        let request = GenerateIterativeSegmentationRequest(seedPoint: seed)
+        request.qualityLevel = Live.quality
+        guard let observation = try? await request.perform(on: frame.pixelBuffer),
+              let mask = try? observation.cgImage,
+              let thumb = thumb(of: mask, frameSize: frameSize)
+        else { return none }
+
+        // Visible part of the frame under scaledToFill, normalized to the frame.
+        let scale = max(viewSize.width / frameSize.width, viewSize.height / frameSize.height)
+        let visibleW = viewSize.width / scale / frameSize.width
+        let visibleH = viewSize.height / scale / frameSize.height
+        let visible = CGRect(x: (1 - visibleW) / 2, y: (1 - visibleH) / 2, width: visibleW, height: visibleH)
+        guard thumb.coverage(of: visible) <= Live.maxScreenCoverage else { return none }
+
+        let tintSize = CGSize(width: (frameSize.width * Live.tintScale).rounded(), height: (frameSize.height * Live.tintScale).rounded())
+        guard let tint = redTint(of: mask, size: tintSize) else { return none }
+
+        return LiveUpdate(
+            result: LiveResult(frame: frame, mask: LiveMask(mask: mask, tint: tint, thumb: thumb)),
+            matchesShown: shown.map { thumb.iou($0) >= Live.matchIoU } ?? false,
+            matchesCandidate: candidate.map { thumb.iou($0) >= Live.matchIoU } ?? false)
+    }
+
+    /// The mask as a 0/1 grid at `Live.compareScale` of the frame (the mask covers the whole frame).
+    private static func thumb(of mask: CGImage, frameSize: CGSize) -> MaskThumb? {
+        let width = max(1, Int((frameSize.width * Live.compareScale).rounded()))
+        let height = max(1, Int((frameSize.height * Live.compareScale).rounded()))
+        guard let gray = grayPixels(of: mask, width: width, height: height) else { return nil }
+        return MaskThumb(width: width, height: height, bits: gray.map { Int($0) >= Live.maskThreshold ? 1 : 0 })
+    }
+
+    private static func grayPixels(of image: CGImage, width: Int, height: Int) -> [UInt8]? {
+        var pixels = [UInt8](repeating: 0, count: width * height)
+        let drawn = pixels.withUnsafeMutableBytes { buffer -> Bool in
+            guard let context = CGContext(data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8,
+                                          bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(),
+                                          bitmapInfo: CGImageAlphaInfo.none.rawValue)
+            else { return false }
+            context.interpolationQuality = .high
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        return drawn ? pixels : nil
+    }
+
+    struct Capture: Sendable {
+        let image: CGImage
+        let selection: Selection?
+    }
+
+    /// Full-size frozen frame and, if the shown result has a mask, its selection. The pixels are
+    /// copied out of the camera buffer, so the buffer can be released afterwards.
+    @concurrent
+    static func capture(_ result: LiveResult) async -> Capture? {
+        let ciImage = CIImage(cvPixelBuffer: result.frame.pixelBuffer)
+        guard let image = ciContext.createCGImage(ciImage, from: ciImage.extent, format: .RGBA8,
+                                                  colorSpace: CGColorSpace(name: CGColorSpace.displayP3))
+        else { return nil }
+
+        guard let live = result.mask,
+              let tint = redTint(of: live.mask, size: CGSize(width: image.width, height: image.height))
+        else { return Capture(image: image, selection: nil) }
+        return Capture(image: image, selection: Selection(image: image, mask: live.mask, tint: tint))
+    }
+
+    /// 50% red where the gray mask is white, clear elsewhere, `size` pixels. The mask is scaled to
+    /// `size` first (it may have a lower resolution but covers the whole image), then blended.
     private static func redTint(of maskCGImage: CGImage, size: CGSize) -> UIImage? {
-        let maskImage = CIImage(cgImage: maskCGImage)
+        let width = Int(size.width), height = Int(size.height)
+        guard width > 0, height > 0,
+              let pixels = grayPixels(of: maskCGImage, width: width, height: height)
+        else { return nil }
+        let scaledMask = pixels.withUnsafeBytes { buffer -> CGImage? in
+            guard let provider = CGDataProvider(data: Data(buffer) as CFData) else { return nil }
+            return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: width,
+                           space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+                           provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+        }
+        guard let scaledMask else { return nil }
+
+        let maskImage = CIImage(cgImage: scaledMask)
         let filter = CIFilter.blendWithMask()
         filter.inputImage = CIImage(color: CIColor(red: 1, green: 0, blue: 0, alpha: 0.5)).cropped(to: maskImage.extent)
         filter.backgroundImage = CIImage(color: .clear).cropped(to: maskImage.extent)
         filter.maskImage = maskImage
         guard let output = filter.outputImage,
-              let result = CIContext().createCGImage(output, from: maskImage.extent)
+              let result = ciContext.createCGImage(output, from: maskImage.extent)
         else { return nil }
-
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        return UIGraphicsImageRenderer(size: size, format: format).image { _ in
-            UIImage(cgImage: result).draw(in: CGRect(origin: .zero, size: size))
-        }
+        return UIImage(cgImage: result)
     }
 
     // MARK: - Vanish (PatchMatch fill)
