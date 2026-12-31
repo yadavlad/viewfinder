@@ -354,7 +354,7 @@ private nonisolated func seedPoint(crosshair: CGPoint, viewSize: CGSize, pixelSi
 /// After the shot: the red tint rises from its live opacity to full, the object stays highlighted,
 /// dissolves with the fill, pauses, then the photo is veiled in soft white, edges first and the
 /// crosshair point last, over 10 s. With no selection, the whitening starts at once.
-/// The ambient track starts on the white screen and loops until the tap.
+/// The ambient track fades in as the whitening ends and loops until the tap.
 private struct WhiteningView: View {
     let photo: UIImage
     let selection: InstanceTinter.Selection?
@@ -377,6 +377,8 @@ private struct WhiteningView: View {
     private let dissolveTime = 5.5     // s, object fades away
     private let emptyPause = 1.0       // s, photo without the object
     private let whitenTime = 10.0      // s, photo turns white
+    private let soundLead = 3.0        // s, sound starts this long before full white
+    private let soundFadeIn = 8.0      // s, sound rises to full volume
     private let soundFadeOut = 1.0     // s, sound fades after the tap
 
     var body: some View {
@@ -415,7 +417,7 @@ private struct WhiteningView: View {
                 }
 
                 withAnimation(.linear(duration: whitenTime)) { progress = 1 }
-                try? await Task.sleep(for: .seconds(whitenTime))
+                try? await Task.sleep(for: .seconds(whitenTime - soundLead))
                 if Task.isCancelled { return }
                 startSound()
             }
@@ -436,7 +438,7 @@ private struct WhiteningView: View {
         .accessibilityAddTraits(.isButton)
     }
 
-    /// Loops the track, which has its own fade-in. Plays in silent mode and pauses other apps' audio.
+    /// Fades the track in and loops it. Plays in silent mode and pauses other apps' audio.
     private func startSound() {
         guard let url = Bundle.main.url(forResource: "ambient", withExtension: "m4a"),
               let player = try? AVAudioPlayer(contentsOf: url)
@@ -445,7 +447,9 @@ private struct WhiteningView: View {
         try? session.setCategory(.playback)
         try? session.setActive(true)
         player.numberOfLoops = -1
+        player.volume = 0
         player.play()
+        player.setVolume(1, fadeDuration: soundFadeIn)
         self.player = player
     }
 
