@@ -24,14 +24,14 @@ static float noise(float3 p) {
     return sum;
 }
 
-/// Opaque, pale gray cloud texture. It drifts and swirls as `phase` grows; its contrast stays the same.
+/// Opaque, pale blue cloud texture. It drifts and swirls as `phase` grows; its contrast stays the same.
 [[ stitchable ]] half4 clouds(float2 position, half4 color, float phase) {
     float2 p = position / 360 + phase * float2(0.35, -0.5);   // 360 pt per cloud, slow drift
     float2 swirl = float2(noise(float3(p, phase * 0.5)), noise(float3(p + 17.3, phase * 0.5)));
     float cloud = noise(float3(p + swirl, phase * 0.25));
-    float gray = mix(0.88, 0.985, smoothstep(-0.45, 0.45, cloud));   // the palette, dark to light
+    float3 blue = mix(float3(0.8, 0.922, 1), float3(0.996, 1, 1), smoothstep(-0.45, 0.45, cloud));   // #CCEBFF to #FEFFFF
 
     // One 8-bit step of grain, so the faint gradients don't show bands.
-    gray += (float(hash(int3(int2(position * 3), 0)) & 1023) / 1023 - 0.5) / 255;
-    return half4(half3(gray), 1);
+    blue += (float(hash(int3(int2(position * 3), 0)) & 1023) / 1023 - 0.5) / 255;
+    return half4(half3(blue), 1);
 }
