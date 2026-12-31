@@ -49,6 +49,7 @@ struct ContentView: View {
 
                                 CrosshairIcon()
                                     .position(crosshairCenter(in: geometry.size))
+                                    .opacity(isCapturing ? 0 : 1)
                             }
                             .task(id: scenePhase == .active) {
                                 await runFrameLoop(viewSize: geometry.size)
@@ -352,7 +353,7 @@ private nonisolated func seedPoint(crosshair: CGPoint, viewSize: CGSize, pixelSi
 
 /// After the shot: the red tint rises from its live opacity to full, the object stays highlighted,
 /// dissolves with the fill, pauses, then the photo is veiled in soft white, edges first and the
-/// crosshair last, over 10 s. With no selection, the whitening starts at once.
+/// crosshair point last, over 10 s. With no selection, the whitening starts at once.
 private struct WhiteningView: View {
     let photo: UIImage
     let selection: InstanceTinter.Selection?
@@ -389,11 +390,6 @@ private struct WhiteningView: View {
                     progress: Double(progress),
                     center: UnitPoint(x: center.x / geometry.size.width, y: center.y / geometry.size.height)
                 )
-
-                CrosshairIcon()
-                    .position(center)
-                    .opacity(1 - progress)
-                    .accessibilityHidden(true)
             }
             .task {
                 if let selection {
@@ -403,10 +399,13 @@ private struct WhiteningView: View {
                     let result = await fill
                     if Task.isCancelled { return }
 
-                    withAnimation(.easeOut(duration: 1)) { tintOpacity = 0 }
-                    withAnimation(.easeInOut(duration: dissolveTime)) { patch = result }
-                    // No fill: nothing dissolves, so wait only for the red to fade.
-                    try? await Task.sleep(for: .seconds((result == nil ? 1 : dissolveTime) + emptyPause))
+                    // One animation for both, so the red and the object fade as one.
+                    let fadeTime = result == nil ? 1 : dissolveTime   // no fill: only the red fades
+                    withAnimation(.easeInOut(duration: fadeTime)) {
+                        tintOpacity = 0
+                        patch = result
+                    }
+                    try? await Task.sleep(for: .seconds(fadeTime + emptyPause))
                     if Task.isCancelled { return }
                 }
 
