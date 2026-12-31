@@ -355,6 +355,7 @@ private nonisolated func seedPoint(crosshair: CGPoint, viewSize: CGSize, pixelSi
 /// dissolves with the fill, pauses, then the photo is veiled in soft white, edges first and the
 /// crosshair point last, over 10 s. With no selection, the whitening starts at once.
 /// The ambient track fades in as the whitening ends and loops until the tap.
+/// Faint clouds pulse on the white with the sound.
 private struct WhiteningView: View {
     let photo: UIImage
     let selection: InstanceTinter.Selection?
@@ -397,6 +398,9 @@ private struct WhiteningView: View {
                     progress: Double(progress),
                     center: UnitPoint(x: center.x / geometry.size.width, y: center.y / geometry.size.height)
                 )
+
+                Clouds(player: player)
+                    .opacity(progress)
             }
             .task {
                 if let selection {
@@ -447,6 +451,7 @@ private struct WhiteningView: View {
         try? session.setCategory(.playback)
         try? session.setActive(true)
         player.numberOfLoops = -1
+        player.isMeteringEnabled = true   // drives the clouds
         player.volume = 0
         player.play()
         player.setVolume(1, fadeDuration: soundFadeIn)
@@ -515,6 +520,49 @@ private struct WhiteVeil: View, Animatable {
     }
 }
 
+/// Faint cloud shade for the white screen: deeper as the sound swells, a slow breath without sound.
+private struct Clouds: View {
+    let player: AVAudioPlayer?
+    @State private var swell = Swell()
+
+    private let calm = 0.03    // darkest shade when quiet, 0...1
+    private let full = 0.08    // darkest shade at full swell
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30)) { timeline in
+            let level = swell.level(at: timeline.date, player: player)
+            Color.black
+                .colorEffect(ShaderLibrary.clouds(
+                    .float(swell.start.distance(to: timeline.date)),
+                    .float(calm + (full - calm) * level)
+                ))
+        }
+    }
+}
+
+/// Smoothed loudness, 0...1. A plain class: it is stepped once per frame, not observed.
+private final class Swell {
+    let start = Date.now
+    private var last = Date.now
+    private var level = 0.0
+
+    private let quiet = -55.0, loud = -30.0   // dB, range of the ambient track
+    private let smoothing = 1.0               // s, larger = softer response
+    private let breath = 8.0                  // s, one pulse without sound
+
+    func level(at date: Date, player: AVAudioPlayer?) -> Double {
+        let target: Double
+        if let player {
+            player.updateMeters()
+            target = min(max((Double(player.averagePower(forChannel: 0)) - quiet) / (loud - quiet), 0), 1)
+        } else {
+            target = 0.5 - 0.5 * cos(start.distance(to: date) / breath * 2 * .pi)
+        }
+        level += (target - level) * (1 - exp(-max(0, last.distance(to: date)) / smoothing))
+        last = date
+        return level
+    }
+}
 
 private nonisolated enum InstanceTinter {
     nonisolated struct Selection: Sendable {
