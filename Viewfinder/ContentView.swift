@@ -354,10 +354,13 @@ private nonisolated func seedPoint(crosshair: CGPoint, viewSize: CGSize, pixelSi
 /// After the shot: the red tint rises from its live opacity to full, the object stays highlighted,
 /// dissolves with the fill, pauses, then the photo is veiled in soft white, edges first and the
 /// crosshair point last, over 10 s. With no selection, the whitening starts at once.
+/// The ambient track starts on the white screen and loops until the tap.
 private struct WhiteningView: View {
     let photo: UIImage
     let selection: InstanceTinter.Selection?
     let onTap: () -> Void
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var player: AVAudioPlayer?
     @State private var progress: CGFloat = 0
     @State private var patch: UIImage?
     @State private var tintOpacity: Double
@@ -373,6 +376,8 @@ private struct WhiteningView: View {
     private let highlightPause = 1.5   // s, object stays highlighted, fade-in included
     private let dissolveTime = 5.5     // s, object fades away
     private let emptyPause = 1.0       // s, photo without the object
+    private let whitenTime = 10.0      // s, photo turns white
+    private let soundFadeOut = 1.0     // s, sound fades after the tap
 
     var body: some View {
         GeometryReader { geometry in
@@ -409,16 +414,50 @@ private struct WhiteningView: View {
                     if Task.isCancelled { return }
                 }
 
-                withAnimation(.linear(duration: 10)) { progress = 1 }
+                withAnimation(.linear(duration: whitenTime)) { progress = 1 }
+                try? await Task.sleep(for: .seconds(whitenTime))
+                if Task.isCancelled { return }
+                startSound()
             }
         }
         .ignoresSafeArea()
         .statusBarHidden()
         .contentShape(Rectangle())
-        .onTapGesture(perform: onTap)
+        .onTapGesture {
+            stopSound()
+            onTap()
+        }
+        .onChange(of: scenePhase) {
+            // The system pauses playback when the app leaves the screen.
+            if scenePhase == .active { player?.play() }
+        }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Return to camera")
         .accessibilityAddTraits(.isButton)
+    }
+
+    /// Loops the track, which has its own fade-in. Plays in silent mode and pauses other apps' audio.
+    private func startSound() {
+        guard let url = Bundle.main.url(forResource: "ambient", withExtension: "m4a"),
+              let player = try? AVAudioPlayer(contentsOf: url)
+        else { return }
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback)
+        try? session.setActive(true)
+        player.numberOfLoops = -1
+        player.play()
+        self.player = player
+    }
+
+    /// Fades out over the camera screen, then lets other apps' audio resume.
+    private func stopSound() {
+        guard let player else { return }
+        player.setVolume(0, fadeDuration: soundFadeOut)
+        Task {
+            try? await Task.sleep(for: .seconds(soundFadeOut))
+            player.stop()
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 
     /// The photo with the fill (if any) on top, same layout for both.
