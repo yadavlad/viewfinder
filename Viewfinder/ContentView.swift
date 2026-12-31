@@ -520,7 +520,7 @@ private struct WhiteVeil: View, Animatable {
     }
 }
 
-/// Pale blue cloud texture that never stops transforming.
+/// Pale gray cloud texture that never stops transforming.
 private struct Clouds: View {
     let player: AVAudioPlayer?
     @State private var flow = Flow()
