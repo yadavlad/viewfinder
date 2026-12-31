@@ -24,14 +24,13 @@ static float noise(float3 p) {
     return sum;
 }
 
-/// Soft cloud shade (black, low alpha) for a white screen; `strength` is the darkest alpha.
-/// Each octave is half as strong, half as wide and twice as fast.
-[[ stitchable ]] half4 clouds(float2 position, half4 color, float time, float strength) {
-    float3 p = float3(position / 320, time / 16);   // 320 pt and 16 s per cloud
-    float sum = noise(p) + noise(p * 2 + 17.3) / 2 + noise(p * 4 + 41.7) / 4;
-    float cloud = smoothstep(-0.7, 0.7, sum);
+/// Opaque, pale gray cloud texture. It changes shape as `phase` grows; its contrast stays the same.
+[[ stitchable ]] half4 clouds(float2 position, half4 color, float phase) {
+    float3 p = float3(position / 320, phase);   // 320 pt per cloud
+    float sum = noise(p) + noise(p * 2 + 17.3) * 0.4 + noise(p * 4 + 41.7) * 0.12;
+    float gray = mix(0.91, 0.985, smoothstep(-0.55, 0.55, sum));   // the palette, dark to light
 
     // One 8-bit step of grain, so the faint gradients don't show bands.
-    float grain = (float(hash(int3(int2(position * 3), 0)) & 1023) / 1023 - 0.5) / 255;
-    return half4(0, 0, 0, half(max(0.0, strength * cloud + grain)));
+    gray += (float(hash(int3(int2(position * 3), 0)) & 1023) / 1023 - 0.5) / 255;
+    return half4(half3(gray), 1);
 }

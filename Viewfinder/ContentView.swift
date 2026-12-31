@@ -355,7 +355,7 @@ private nonisolated func seedPoint(crosshair: CGPoint, viewSize: CGSize, pixelSi
 /// dissolves with the fill, pauses, then the photo is veiled in soft white, edges first and the
 /// crosshair point last, over 10 s. With no selection, the whitening starts at once.
 /// The ambient track fades in as the whitening ends and loops until the tap.
-/// Faint clouds pulse on the white with the sound.
+/// The white is a pale cloud texture that keeps transforming, faster as the sound swells.
 private struct WhiteningView: View {
     let photo: UIImage
     let selection: InstanceTinter.Selection?
@@ -394,13 +394,13 @@ private struct WhiteningView: View {
                         .opacity(tintOpacity)
                 }
 
-                WhiteVeil(
-                    progress: Double(progress),
-                    center: UnitPoint(x: center.x / geometry.size.width, y: center.y / geometry.size.height)
-                )
-
                 Clouds(player: player)
-                    .opacity(progress)
+                    .mask {
+                        WhiteVeil(
+                            progress: Double(progress),
+                            center: UnitPoint(x: center.x / geometry.size.width, y: center.y / geometry.size.height)
+                        )
+                    }
             }
             .task {
                 if let selection {
@@ -451,7 +451,7 @@ private struct WhiteningView: View {
         try? session.setCategory(.playback)
         try? session.setActive(true)
         player.numberOfLoops = -1
-        player.isMeteringEnabled = true   // drives the clouds
+        player.isMeteringEnabled = true   // sets the clouds' speed
         player.volume = 0
         player.play()
         player.setVolume(1, fadeDuration: soundFadeIn)
@@ -520,47 +520,40 @@ private struct WhiteVeil: View, Animatable {
     }
 }
 
-/// Faint cloud shade for the white screen: deeper as the sound swells, a slow breath without sound.
+/// Pale gray cloud texture that never stops transforming.
 private struct Clouds: View {
     let player: AVAudioPlayer?
-    @State private var swell = Swell()
-
-    private let calm = 0.03    // darkest shade when quiet, 0...1
-    private let full = 0.08    // darkest shade at full swell
+    @State private var flow = Flow()
 
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 30)) { timeline in
-            let level = swell.level(at: timeline.date, player: player)
-            Color.black
-                .colorEffect(ShaderLibrary.clouds(
-                    .float(swell.start.distance(to: timeline.date)),
-                    .float(calm + (full - calm) * level)
-                ))
+            Color.white
+                .colorEffect(ShaderLibrary.clouds(.float(flow.phase(at: timeline.date, player: player))))
         }
     }
 }
 
-/// Smoothed loudness, 0...1. A plain class: it is stepped once per frame, not observed.
-private final class Swell {
-    let start = Date.now
+/// Position in the clouds' transformation. A plain class: it is stepped once per frame, not observed.
+private final class Flow {
     private var last = Date.now
-    private var level = 0.0
+    private var level = 0.0   // smoothed loudness, 0...1
+    private var phase = 0.0
 
-    private let quiet = -55.0, loud = -30.0   // dB, range of the ambient track
-    private let smoothing = 1.0               // s, larger = softer response
-    private let breath = 8.0                  // s, one pulse without sound
+    private let calmSpeed = 0.08, fullSpeed = 0.2   // shapes per second, when quiet and at full swell
+    private let quiet = -55.0, loud = -30.0         // dB, range of the ambient track
+    private let smoothing = 1.0                     // s, larger = softer response
 
-    func level(at date: Date, player: AVAudioPlayer?) -> Double {
-        let target: Double
+    func phase(at date: Date, player: AVAudioPlayer?) -> Double {
+        var target = 0.0
         if let player {
             player.updateMeters()
             target = min(max((Double(player.averagePower(forChannel: 0)) - quiet) / (loud - quiet), 0), 1)
-        } else {
-            target = 0.5 - 0.5 * cos(start.distance(to: date) / breath * 2 * .pi)
         }
-        level += (target - level) * (1 - exp(-max(0, last.distance(to: date)) / smoothing))
+        let step = min(max(0, last.distance(to: date)), 0.1)   // no jump after a pause
         last = date
-        return level
+        level += (target - level) * (1 - exp(-step / smoothing))
+        phase += (calmSpeed + (fullSpeed - calmSpeed) * level) * step
+        return phase
     }
 }
 
