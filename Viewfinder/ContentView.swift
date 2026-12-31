@@ -539,9 +539,9 @@ private final class Flow {
     private var level = 0.0   // smoothed loudness, 0...1
     private var phase = 0.0
 
-    private let calmSpeed = 0.08, fullSpeed = 0.2   // shapes per second, when quiet and at full swell
+    private let calmSpeed = 0.08, fullSpeed = 0.2   // phase per second, when quiet and at full swell
     private let quiet = -55.0, loud = -30.0         // dB, range of the ambient track
-    private let smoothing = 1.0                     // s, larger = softer response
+    private let smoothing = 3.0                     // s, larger = softer response
 
     func phase(at date: Date, player: AVAudioPlayer?) -> Double {
         var target = 0.0
