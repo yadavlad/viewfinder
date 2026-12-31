@@ -440,7 +440,7 @@ private struct WhiteningView: View {
 
     /// Fades the track in and loops it. Plays in silent mode and pauses other apps' audio.
     private func startSound() {
-        guard let url = Bundle.main.url(forResource: "ambient", withExtension: "m4a"),
+        guard let url = Bundle.main.url(forResource: "ambient", withExtension: "mp3"),
               let player = try? AVAudioPlayer(contentsOf: url)
         else { return }
         let session = AVAudioSession.sharedInstance()
